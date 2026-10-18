@@ -68,6 +68,7 @@ class QuotaFeed:
         self.data = None
         self.lock = threading.Lock()
         self.stop = False
+        self.refresh_event = threading.Event()
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
@@ -81,10 +82,11 @@ class QuotaFeed:
                     self.data = data
                 elif self.data is None:
                     self.data = {}
-            for _ in range(int(POLL_INTERVAL * 10)):
-                if self.stop:
-                    return
-                time.sleep(0.1)
+            self.refresh_event.wait(POLL_INTERVAL)
+            self.refresh_event.clear()
+
+    def refresh_now(self):
+        self.refresh_event.set()
 
     def snapshot(self):
         with self.lock:
@@ -92,13 +94,13 @@ class QuotaFeed:
 
 
 def decide(feed, now):
-    """返回 (mood, 短消息, 详情行列表)。"""
+    """返回 (mood, 短消息, 详情行, 5h提醒, 周额度剩余比例)。"""
     data = feed.snapshot()
     if data is None:
-        return "unknown", "量体温中…", ["正在问云端要数据…"]
+        return "unknown", "量体温中…", ["正在问云端要数据…"], None, None
     if not data:
         return "unknown", "接口没打通", ["云端没搭理我，",
-                                      "检查下网络？本地算盘还能用。"]
+                                      "检查下网络？本地算盘还能用。"], None, None
 
     usages = data.get("usages") or {}
     w5 = usages.get("limit_5h") or {}
@@ -107,9 +109,12 @@ def decide(feed, now):
     wallet = data.get("booster_wallet") or {}
 
     detail = []
+    notice = None
     if w5:
         r5 = parse_time(w5["reset_time"])
         detail.append(f"5小时窗口 {w5['used_ratio']:.0%} · {r5:%H:%M} 恢复")
+        if w5["used_ratio"] >= 0.8:
+            notice = f"5小时窗口 {w5['used_ratio']:.0%} 了，让我喘口气（{r5:%H:%M} 恢复）"
     wu = wr = None
     if w7:
         wu = w7["used_ratio"]
@@ -126,19 +131,20 @@ def decide(feed, now):
                       f" / 上限 ¥{int(ml['priceInCents']) / 100:.2f}")
 
     if mu.get("priceInCents") and int(mu["priceInCents"]) > 0:
-        return "alarm", "动了你的真金白银！", detail
+        return "alarm", "动了你的真金白银！", detail, notice, None
     if not w7:
-        return "unknown", "周额度没读到", detail
+        return "unknown", "周额度没读到", detail, notice, None
 
+    ring_frac = max(0.0, 1.0 - wu)
     elapsed = 1.0 - (wr - now) / timedelta(days=7)
     elapsed = min(1.0, max(0.0, elapsed))
     if wu >= 0.98:
-        return "done", "本周吃干抹净，歇了", detail
+        return "done", "本周吃干抹净，歇了", detail, notice, ring_frac
     if wu < elapsed - 0.20:
         left_h = (wr - now).total_seconds() / 3600
         msg = f"要花不完了！还剩 {1 - wu:.0%}" if left_h < 24 else "省过头啦，快使唤我"
-        return "anxious", msg, detail
-    return "ok", random.choice(QUIPS), detail
+        return "anxious", msg, detail, notice, ring_frac
+    return "ok", random.choice(QUIPS), detail, notice, ring_frac
 
 
 # ---------------------------------------------------------------- 透明分层窗口
@@ -266,7 +272,7 @@ def wrap_text(draw, text, f, max_w):
 
 
 def draw_frame(mood, sx, sy, hop_y, eye_scale, shake_x, bubble_lines,
-               now_mono):
+               now_mono, ring_frac=None, mono_oy=0.0):
     img = Image.new("RGBA", (W * SS, H * SS), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     if bubble_lines:
@@ -277,6 +283,22 @@ def draw_frame(mood, sx, sy, hop_y, eye_scale, shake_x, bubble_lines,
     cy = (BALL_CY + hop_y) * SS
     rx = BALL_D / 2 * sx * SS
     ry = BALL_D / 2 * sy * SS
+
+    # 额度环：贴着球外圈，整圈=周额度全须全尾，随消耗变细变短
+    if ring_frac is not None:
+        ring_r = BALL_D / 2 + 8
+        if ring_frac > 0.5:
+            ring_c = GOLD
+        elif ring_frac > 0.2:
+            ring_c = (240, 170, 60)
+        else:
+            ring_c = (228, 78, 78)
+        box = [cx - ring_r * SS, cy - ring_r * SS,
+               cx + ring_r * SS, cy + ring_r * SS]
+        d.arc(box, 0, 360, fill=ring_c + (60,), width=3 * SS)
+        if ring_frac > 0.005:
+            d.arc(box, -90, -90 + 360 * ring_frac, fill=ring_c + (230,),
+                  width=3 * SS)
 
     # 地面影子
     sh_rx = BALL_D * 0.36 * sx * SS
@@ -301,9 +323,9 @@ def draw_frame(mood, sx, sy, hop_y, eye_scale, shake_x, bubble_lines,
                              exs + ew / 2, eys + eh / 2],
                             radius=ew / 2, fill=WHITE + (255,))
 
-    # 单片眼镜：金圈套右眼 + 垂链
+    # 单片眼镜：金圈套右眼 + 垂链；蹦跶时会滞后晃动
     mx = cx + 29 * sx * SS
-    my = cy - 6 * sy * SS
+    my = cy - 6 * sy * SS + mono_oy * SS
     mr = 30 * SS
     d.ellipse([mx - mr, my - mr, mx + mr, my + mr],
               outline=GOLD + (255,), width=4 * SS)
@@ -314,6 +336,36 @@ def draw_frame(mood, sx, sy, hop_y, eye_scale, shake_x, bubble_lines,
                   outline=GOLD + (255,), width=2 * SS)
 
     return img.resize((W, H), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------- 开机自启
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "k3团子"
+
+
+def autostart_get():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            val, _ = winreg.QueryValueEx(k, AUTOSTART_NAME)
+            return bool(val)
+    except OSError:
+        return False
+
+
+def autostart_set(on):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                        winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ,
+                              f'pythonw.exe "{os.path.abspath(__file__)}"')
+        else:
+            try:
+                winreg.DeleteValue(k, AUTOSTART_NAME)
+            except FileNotFoundError:
+                pass
 
 
 # ---------------------------------------------------------------- 主程序
@@ -354,8 +406,11 @@ class Pet:
         self.mood = "unknown"
         self.msg = "量体温中…"
         self.detail = []
+        self.notice = None
+        self.ring_frac = None
         self.show_detail = False
         self.last_refresh = 0.0
+        self.mono_oy = 0.0
 
         self.start = time.monotonic()
         self.next_blink = self.start + 2.0
@@ -378,7 +433,18 @@ class Pet:
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="详细算盘", command=self.toggle_detail)
+        self.menu.add_command(label="刷新数据", command=self.feed.refresh_now)
+        self.autostart_var = tk.BooleanVar(value=autostart_get())
+        self.menu.add_checkbutton(label="开机自启", variable=self.autostart_var,
+                                  command=self.on_autostart_toggle)
+        self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.quit)
+
+    def on_autostart_toggle(self):
+        try:
+            autostart_set(self.autostart_var.get())
+        except OSError:
+            self.autostart_var.set(autostart_get())
 
     # ---- 交互 ----
     def on_press(self, e):
@@ -422,6 +488,7 @@ class Pet:
 
     def quit(self):
         self.feed.stop = True
+        self.feed.refresh_event.set()
         self.root.destroy()
 
     # ---- 动画 ----
@@ -430,7 +497,8 @@ class Pet:
         t = time.monotonic() - self.start
 
         if time.monotonic() - self.last_refresh > 1.0:
-            self.mood, self.msg, self.detail = decide(self.feed, now)
+            (self.mood, self.msg, self.detail,
+             self.notice, self.ring_frac) = decide(self.feed, now)
             self.last_refresh = time.monotonic()
 
         period, amp = {"ok": (2.6, 0.035), "anxious": (1.0, 0.065),
@@ -480,20 +548,26 @@ class Pet:
             eye = 0.12
 
         # 气泡内容
+        measurer = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
         if self.show_detail:
             lines = []
             for ln in self.detail:
-                lines.extend(wrap_text(ImageDraw.Draw(
-                    Image.new("RGBA", (8, 8))), ln, font(12),
-                    (W - 40) * SS))
+                lines.extend(wrap_text(measurer, ln, font(12),
+                                       (W - 40) * SS))
             bubble = lines or self.msg
         elif self.mood in ("anxious", "alarm", "unknown"):
-            bubble = wrap_text(ImageDraw.Draw(Image.new("RGBA", (8, 8))),
-                               self.msg, font(12), (W - 40) * SS)
+            bubble = wrap_text(measurer, self.msg, font(12), (W - 40) * SS)
+        elif self.notice and int(t) % 180 < 12:
+            # 5h 窗口预警：每 3 分钟冒 12 秒泡，不常驻吵人
+            bubble = wrap_text(measurer, self.notice, font(12), (W - 40) * SS)
         else:
             bubble = None
 
-        img = draw_frame(self.mood, sx, sy, hop_y, eye, shake_x, bubble, t)
+        # 单片眼镜果冻滞后：球跳它慢半拍
+        self.mono_oy += ((-hop_y * 0.15) - self.mono_oy) * 0.2
+
+        img = draw_frame(self.mood, sx, sy, hop_y, eye, shake_x, bubble, t,
+                         ring_frac=self.ring_frac, mono_oy=self.mono_oy)
         push_pixels(self.hwnd, img)
         self.root.after(33, self.tick)
 
