@@ -389,13 +389,17 @@ class Pet:
 
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        x, y = sw - W - 60, sh - H - 90
+        st = {}
         try:
             st = eval(open(STATE_PATH, encoding="utf-8").read())
-            x, y = int(st.get("x", x)), int(st.get("y", y))
         except Exception:
             pass
-        self.root.geometry(f"{W}x{H}+{x}+{y}")
+        self.scale = max(0.6, min(1.6, float(st.get("scale", 1.0))))
+        self.cur_w = int(W * self.scale)
+        self.cur_h = int(H * self.scale)
+        x = int(st.get("x", sw - self.cur_w - 60))
+        y = int(st.get("y", sh - self.cur_h - 90))
+        self.root.geometry(f"{self.cur_w}x{self.cur_h}+{x}+{y}")
         self.root.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) \
             or self.root.winfo_id()
@@ -425,15 +429,19 @@ class Pet:
         self.last_drag_x = 0.0
         self.drag_v = 0.0
         self.moved = False
+        self.snap_target = None
 
         self.root.bind("<Button-1>", self.on_press)
         self.root.bind("<B1-Motion>", self.on_drag)
         self.root.bind("<ButtonRelease-1>", self.on_release)
         self.root.bind("<Button-3>", self.on_menu)
+        self.root.bind("<MouseWheel>", self.on_wheel)
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="详细算盘", command=self.toggle_detail)
         self.menu.add_command(label="刷新数据", command=self.feed.refresh_now)
+        self.menu.add_command(label="变大", command=lambda: self.set_scale(self.scale + 0.15))
+        self.menu.add_command(label="变小", command=lambda: self.set_scale(self.scale - 0.15))
         self.autostart_var = tk.BooleanVar(value=autostart_get())
         self.menu.add_checkbutton(label="开机自启", variable=self.autostart_var,
                                   command=self.on_autostart_toggle)
@@ -450,6 +458,7 @@ class Pet:
     def on_press(self, e):
         self.dragging = True
         self.moved = False
+        self.snap_target = None
         self.drag_origin = (e.x_root, e.y_root)
         geo = self.root.geometry().split("+")
         self.win_origin = (int(geo[1]), int(geo[2]))
@@ -474,11 +483,52 @@ class Pet:
         self.drag_v = 0.0
         self.release_at = time.monotonic()
         geo = self.root.geometry().split("+")
+        if self.moved:
+            self.snap_target = self.edge_snap(int(geo[1]), int(geo[2]))
+        else:
+            self.save_state(int(geo[1]), int(geo[2]))
+
+    def edge_snap(self, x, y):
+        """松手时离屏幕边缘 40px 以内就吸上去。"""
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        SNAP = 40
+        if x < SNAP:
+            x = 0
+        elif sw - (x + self.cur_w) < SNAP:
+            x = sw - self.cur_w
+        if y < SNAP:
+            y = 0
+        elif sh - (y + self.cur_h) < SNAP:
+            y = sh - self.cur_h
+        return (x, y)
+
+    def save_state(self, x=None, y=None):
+        if x is None or y is None:
+            geo = self.root.geometry().split("+")
+            x, y = int(geo[1]), int(geo[2])
         try:
             with open(STATE_PATH, "w", encoding="utf-8") as f:
-                f.write(repr({"x": int(geo[1]), "y": int(geo[2])}))
+                f.write(repr({"x": x, "y": y, "scale": self.scale}))
         except Exception:
             pass
+
+    def set_scale(self, s):
+        s = max(0.6, min(1.6, s))
+        if abs(s - self.scale) < 1e-6:
+            return
+        geo = self.root.geometry().split("+")
+        cx = int(geo[1]) + self.cur_w // 2
+        cy = int(geo[2]) + self.cur_h // 2
+        self.scale = s
+        self.cur_w = int(W * s)
+        self.cur_h = int(H * s)
+        self.root.geometry(f"{self.cur_w}x{self.cur_h}"
+                           f"+{cx - self.cur_w // 2}+{cy - self.cur_h // 2}")
+        self.save_state()
+
+    def on_wheel(self, e):
+        self.set_scale(self.scale + (0.15 if e.delta > 0 else -0.15))
 
     def on_menu(self, e):
         self.menu.tk_popup(e.x_root, e.y_root)
@@ -495,6 +545,19 @@ class Pet:
     def tick(self):
         now = datetime.now().astimezone()
         t = time.monotonic() - self.start
+
+        # 贴边吸附：松手后滑过去
+        if self.snap_target is not None and not self.dragging:
+            geo = self.root.geometry().split("+")
+            x, y = int(geo[1]), int(geo[2])
+            tx, ty = self.snap_target
+            nx, ny = x + (tx - x) * 0.35, y + (ty - y) * 0.35
+            if abs(tx - nx) < 1.5 and abs(ty - ny) < 1.5:
+                self.root.geometry(f"+{tx}+{ty}")
+                self.snap_target = None
+                self.save_state(tx, ty)
+            else:
+                self.root.geometry(f"+{int(nx)}+{int(ny)}")
 
         if time.monotonic() - self.last_refresh > 1.0:
             (self.mood, self.msg, self.detail,
@@ -568,6 +631,8 @@ class Pet:
 
         img = draw_frame(self.mood, sx, sy, hop_y, eye, shake_x, bubble, t,
                          ring_frac=self.ring_frac, mono_oy=self.mono_oy)
+        if self.scale != 1.0:
+            img = img.resize((self.cur_w, self.cur_h), Image.LANCZOS)
         push_pixels(self.hwnd, img)
         self.root.after(33, self.tick)
 
