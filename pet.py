@@ -2,6 +2,7 @@
 """k3 团子：蹲在桌面角落的额度守财奴。
 
 - 云端额度接口读数（复用 quota.py 的 fetch_cloud），几分钟自己刷一次
+- 本地 Kimi Code 会话记录提供准实时 token 计量，云端掉线也能看
 - 节奏落后（额度要花不完）→ 团子焦虑蹦跶；动了额外额度钱包 → 红温报警
 - 左键点它：展开/收起详细算盘；按住拖：捏扁带走；右键：菜单
 - 真·每像素透明分层窗口（UpdateLayeredWindow），圆球边缘不糊
@@ -22,6 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from quota import fetch_cloud, parse_time  # noqa: E402
+from token_feed import TokenFeed, format_tokens, input_total  # noqa: E402
 
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "pet_state.json")
@@ -145,6 +147,40 @@ def decide(feed, now):
         msg = f"要花不完了！还剩 {1 - wu:.0%}" if left_h < 24 else "省过头啦，快使唤我"
         return "anxious", msg, detail, notice, ring_frac
     return "ok", random.choice(QUIPS), detail, notice, ring_frac
+
+
+def token_detail_lines(data):
+    if not data or not data.get("available"):
+        return []
+    model = (data.get("model") or "本地账本").split("/")[-1]
+    context = (format_tokens(data["context_tokens"])
+               if data.get("context_tokens") is not None else "—")
+    lines = [f"{model} · 上下文 {context}"]
+    turn = data.get("turn")
+    if turn:
+        lines.append(f"本轮 入{format_tokens(input_total(turn))}"
+                     f" · 出{format_tokens(turn['output'])}")
+    today = data.get("today") or {}
+    lines.append(f"今日 入{format_tokens(input_total(today))}"
+                 f" · 出{format_tokens(today.get('output', 0))}")
+    return lines
+
+
+def token_activity_bubble(data):
+    if not data:
+        return None
+    speed = data.get("last_speed")
+    now_ms = int(time.time() * 1000)
+    fresh = (speed is not None
+             and 0 <= now_ms - data.get("last_speed_time", 0) < 8000)
+    if data.get("active"):
+        if speed is not None:
+            return f"生成中 · 最近 {speed:.1f} token/s"
+        return "生成中，token 账本待命"
+    if fresh:
+        return (f"上一步 {format_tokens(data['last_output'])} token"
+                f" · {speed:.1f}/s")
+    return None
 
 
 # ---------------------------------------------------------------- 透明分层窗口
@@ -407,6 +443,8 @@ class Pet:
         setup_layered(self.hwnd)
 
         self.feed = QuotaFeed()
+        self.token_feed = TokenFeed()
+        self.token_data = None
         self.mood = "unknown"
         self.msg = "量体温中…"
         self.detail = []
@@ -439,7 +477,7 @@ class Pet:
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="详细算盘", command=self.toggle_detail)
-        self.menu.add_command(label="刷新数据", command=self.feed.refresh_now)
+        self.menu.add_command(label="刷新数据", command=self.refresh_data)
         self.menu.add_command(label="变大", command=lambda: self.set_scale(self.scale + 0.15))
         self.menu.add_command(label="变小", command=lambda: self.set_scale(self.scale - 0.15))
         self.autostart_var = tk.BooleanVar(value=autostart_get())
@@ -536,9 +574,15 @@ class Pet:
     def toggle_detail(self):
         self.show_detail = not self.show_detail
 
+    def refresh_data(self):
+        self.feed.refresh_now()
+        self.token_feed.refresh_now()
+
     def quit(self):
         self.feed.stop = True
         self.feed.refresh_event.set()
+        self.token_feed.stop = True
+        self.token_feed.refresh_event.set()
         self.root.destroy()
 
     # ---- 动画 ----
@@ -562,6 +606,7 @@ class Pet:
         if time.monotonic() - self.last_refresh > 1.0:
             (self.mood, self.msg, self.detail,
              self.notice, self.ring_frac) = decide(self.feed, now)
+            self.token_data = self.token_feed.snapshot()
             self.last_refresh = time.monotonic()
 
         period, amp = {"ok": (2.6, 0.035), "anxious": (1.0, 0.065),
@@ -612,17 +657,23 @@ class Pet:
 
         # 气泡内容
         measurer = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+        activity_bubble = token_activity_bubble(self.token_data)
         if self.show_detail:
             lines = []
-            for ln in self.detail:
+            for ln in self.detail + token_detail_lines(self.token_data):
                 lines.extend(wrap_text(measurer, ln, font(12),
                                        (W - 40) * SS))
             bubble = lines or self.msg
-        elif self.mood in ("anxious", "alarm", "unknown"):
+        elif self.mood in ("anxious", "alarm"):
             bubble = wrap_text(measurer, self.msg, font(12), (W - 40) * SS)
         elif self.notice and int(t) % 180 < 12:
             # 5h 窗口预警：每 3 分钟冒 12 秒泡，不常驻吵人
             bubble = wrap_text(measurer, self.notice, font(12), (W - 40) * SS)
+        elif activity_bubble:
+            bubble = wrap_text(measurer, activity_bubble, font(12),
+                               (W - 40) * SS)
+        elif self.mood == "unknown":
+            bubble = wrap_text(measurer, self.msg, font(12), (W - 40) * SS)
         else:
             bubble = None
 
