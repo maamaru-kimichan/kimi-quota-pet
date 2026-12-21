@@ -4,6 +4,7 @@
 - 云端额度接口读数（复用 quota.py 的 fetch_cloud），几分钟自己刷一次
 - 本地 Kimi Code 会话记录提供准实时 token 计量，云端掉线也能看
 - 节奏落后（额度要花不完）→ 团子焦虑蹦跶；动了额外额度钱包 → 红温报警
+- 每次读数记进 quota_history.jsonl 账本；刷新时间没变用量却暴跌 → 红温报警抓现行
 - 左键点它：展开/收起详细算盘；按住拖：捏扁带走；右键：菜单
 - 真·每像素透明分层窗口（UpdateLayeredWindow），圆球边缘不糊
 """
@@ -22,7 +23,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from quota import fetch_cloud, parse_time  # noqa: E402
+from quota import fetch_cloud, parse_time, log_snapshot, detect_rollback  # noqa: E402
 from token_feed import TokenFeed, format_tokens, input_total  # noqa: E402
 
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -68,6 +69,7 @@ def font(size):
 class QuotaFeed:
     def __init__(self):
         self.data = None
+        self.alert = None          # {"msg": str, "ts": float} 额度回档报警
         self.lock = threading.Lock()
         self.stop = False
         self.refresh_event = threading.Event()
@@ -81,7 +83,11 @@ class QuotaFeed:
                 data = None
             with self.lock:
                 if data is not None:
+                    msg = detect_rollback(self.data, data)
+                    if msg:
+                        self.alert = {"msg": msg, "ts": time.time()}
                     self.data = data
+                    log_snapshot(data)
                 elif self.data is None:
                     self.data = {}
             self.refresh_event.wait(POLL_INTERVAL)
@@ -93,6 +99,12 @@ class QuotaFeed:
     def snapshot(self):
         with self.lock:
             return self.data
+
+    def active_alert(self, ttl=3 * 3600):
+        with self.lock:
+            if self.alert and time.time() - self.alert["ts"] < ttl:
+                return self.alert["msg"]
+            return None
 
 
 def decide(feed, now):
@@ -134,6 +146,12 @@ def decide(feed, now):
 
     if mu.get("priceInCents") and int(mu["priceInCents"]) > 0:
         return "alarm", "动了你的真金白银！", detail, notice, None
+
+    rollback = feed.active_alert()
+    if rollback:
+        detail.append("账本 quota_history.jsonl 已留证")
+        return "alarm", rollback, detail, notice, None
+
     if not w7:
         return "unknown", "周额度没读到", detail, notice, None
 

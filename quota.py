@@ -20,6 +20,8 @@ from datetime import datetime, timedelta
 
 KIMI_HOME = os.path.expanduser(os.path.join("~", ".kimi-code"))
 CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098"
+HISTORY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "quota_history.jsonl")
 
 # 梯子不走系统代理也能直连 kimi，干脆绕开，免得 Clash 没开时算盘打不开
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -130,6 +132,49 @@ def fetch_local(base, token):
     return data["quota"]["usages"]
 
 
+def log_snapshot(data):
+    """把本次云端读数追加到本地账本，额度回退/补偿留证用。失败不吭声。"""
+    if not data:
+        return
+    try:
+        usages = data.get("usages") or {}
+        w5 = usages.get("limit_5h") or {}
+        w7 = usages.get("limit_7d") or {}
+        top = data.get("usage") or {}
+        wallet = data.get("booster_wallet") or {}
+        rec = {
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "5h": w5.get("used_ratio"),
+            "7d": w7.get("used_ratio"),
+            "7d_reset": w7.get("reset_time"),
+            "pts_used": top.get("used"),
+            "pts_limit": top.get("limit"),
+            "wallet_monthly_cents":
+                (wallet.get("monthlyUsed") or {}).get("priceInCents"),
+        }
+        with open(HISTORY_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def detect_rollback(prev, curr, threshold=0.10):
+    """刷新时间没变、周用量却暴跌 threshold 以上 → 官方动了手脚。返回报警文案。"""
+    try:
+        prev_w7 = (prev or {}).get("usages", {}).get("limit_7d") or {}
+        curr_w7 = (curr or {}).get("usages", {}).get("limit_7d") or {}
+        pu, cu = prev_w7.get("used_ratio"), curr_w7.get("used_ratio")
+        if pu is None or cu is None:
+            return None
+        if prev_w7.get("reset_time") != curr_w7.get("reset_time"):
+            return None  # 正常刷新了，不算回退
+        if pu - cu >= threshold:
+            return f"周额度回档了！{pu:.0%} → {cu:.0%}，刷新时间没变，官方动了手脚"
+    except Exception:
+        pass
+    return None
+
+
 def parse_time(text):
     return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone()
 
@@ -213,6 +258,7 @@ def main():
 
     cloud = fetch_cloud()
     if cloud:
+        log_snapshot(cloud)
         usages = cloud.get("usages", {})
         w5 = usages.get("limit_5h")
         if w5:
