@@ -147,6 +147,9 @@ def log_snapshot(data):
             "5h": w5.get("used_ratio"),
             "7d": w7.get("used_ratio"),
             "7d_reset": w7.get("reset_time"),
+            "month": (usages.get("limit_month_total") or {}).get("used_ratio"),
+            "month_reset":
+                (usages.get("limit_month_total") or {}).get("reset_time"),
             "pts_used": top.get("used"),
             "pts_limit": top.get("limit"),
             "wallet_monthly_cents":
@@ -237,6 +240,13 @@ def show_7d(used_ratio, reset_at, now, absolute=None):
     print()
 
 
+def show_month(used_ratio, reset_at, now):
+    print(f"  🗓 月额度      {bar(used_ratio)} {used_ratio:.1%}")
+    print(f"     {reset_at:%m-%d %H:%M} 刷新（还有 {fmt_countdown(reset_at, now)}）")
+    print("     这个才是水箱，周额度只是阀门。")
+    print()
+
+
 def show_wallet(wallet):
     if not wallet:
         return
@@ -271,6 +281,9 @@ def main():
         if w7:
             show_7d(w7["used_ratio"], parse_time(w7["reset_time"]), now,
                     absolute)
+        wm = usages.get("limit_month_total") or usages.get("limit_month_code")
+        if wm:
+            show_month(wm["used_ratio"], parse_time(wm["reset_time"]), now)
         show_wallet(cloud.get("booster_wallet"))
     else:
         base, token = find_live_server()
@@ -289,12 +302,11 @@ def main():
         w7 = usages.get("limit7d")
         if w7:
             show_7d(w7["usedRatio"], parse_time(w7["resetAt"]), now)
+        wm = usages.get("limitMonthTotal") or usages.get("limit_month_total")
+        if wm:
+            show_month(wm.get("usedRatio", wm.get("used_ratio")),
+                       parse_time(wm.get("resetAt", wm.get("reset_time"))), now)
 
-    print("  🗓 月度总账（2026-10-18 网页读数校准）")
-    print("     月额度每月 17 日 09:58 刷新；按当前口径，")
-    print("     周额度吃满 ≈ 月额度的 20%，一个月约 4.3 个周周期，")
-    print("     周周吃满也才八成多——放心用，别放着过期。")
-    print("     精确月用量：Kimi 网页 → 设置 → 订阅 → 我的额度。")
     print()
     return 0
 

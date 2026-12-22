@@ -138,6 +138,12 @@ def decide(feed, now):
             pts = f"（{top.get('used', '?')}/{top['limit']} 点）"
         detail.append(f"周额度 {wu:.1%} {pts}")
         detail.append(f"{wr:%m-%d %H:%M} 刷新")
+    wm = usages.get("limit_month_total") or {}
+    if wm:
+        rm = parse_time(wm["reset_time"])
+        detail.append(f"月额度 {wm['used_ratio']:.1%} · {rm:%m-%d} 刷新")
+        if wm["used_ratio"] >= 0.9:
+            notice = f"月额度 {wm['used_ratio']:.0%} 了，水箱快见底，悠着点"
     mu = wallet.get("monthlyUsed") or {}
     ml = wallet.get("monthlyChargeLimit") or {}
     if ml.get("priceInCents") is not None:

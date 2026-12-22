@@ -43,13 +43,12 @@ k3，一颗戴单片眼镜的蓝色团子。本体是[まあ丸](https://github.
 （`api.kimi.com/coding/v1/usages`），只读，不写任何东西。
 token 过期会自动用 refresh_token 续期。
 Kimi Code 没在跑也能用。
+2026-12-22 起接口新增月额度字段（`limit_month_total`），水箱也能监控了。
 
 Token 计量：后台跟踪 `~/.kimi-code/sessions/` 下各会话、各 Agent 的
 `wire.jsonl` 新增记录。当前上下文取 `token_counting.measured`，本轮汇总取
 `usage.record`，今日累计和生成速度按每次 `step.end` 计算，避免重复相加。
 这里统计的是模型处理量，不等于会员剩余额度；云端额度接口掉线也不影响本地账本。
-
-查不到的：月总额度（官方只放在网页版订阅页）。
 
 ## 跑起来
 
